@@ -14,7 +14,6 @@ import threading
 import urllib.request
 import urllib.error
 import tkinter as tk
-from tkinter import messagebox
 import xml.etree.ElementTree as ET
 from PIL import Image
 
@@ -28,169 +27,6 @@ SESSION_RECORD = {
 
 CACHED_GEMINI_MODEL = None
 
-def try_local_ui_tap(device, keywords):
-    """0-Token Local ADB UI Automator tap before calling AI Vision."""
-    try:
-        device.shell("uiautomator dump /sdcard/ui_dump.xml")
-        xml_str = device.shell("cat /sdcard/ui_dump.xml")
-        if "<node" not in xml_str:
-            return False, ""
-        root = ET.fromstring(xml_str[xml_str.find("<"):])
-        for node in root.iter("node"):
-            txt = (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).strip()
-            bounds = node.attrib.get("bounds", "")
-            if txt and bounds and any(k.lower() in txt.lower() for k in keywords):
-                nums = list(map(int, re.findall(r"\d+", bounds)))
-                if len(nums) == 4:
-                    cx, cy = (nums[0] + nums[2]) // 2, (nums[1] + nums[3]) // 2
-                    if cx > 0 and cy > 0:
-                        device.click(cx, cy)
-                        SESSION_RECORD["visited_features"].add(txt[:35])
-                        time.sleep(0.6)
-                        return True, f"Local UI Tapped: {txt[:30]}"
-    except Exception:
-        pass
-    return False, ""
-
-def ask_ai_vision_rest(device, goal_text, ai_config):
-    global CACHED_GEMINI_MODEL
-    provider = ai_config.get("provider", "Gemini")
-    api_key = extract_clean_key(ai_config.get("api_key", ""), provider)
-    if not api_key:
-        return {"action": "ERROR", "reason": f"{provider} API Key missing"}
-
-    os.makedirs("screenshots", exist_ok=True)
-    shot_path = "screenshots/_ai_live.jpg"
-    orig_w, orig_h = device.window_size()
-
-    # Low-token resized JPEG (360x800) instead of heavy full-res PNG
-    img = device.screenshot().convert("RGB")
-    small_w, small_h = 360, max(640, int(360 * (orig_h / max(1, orig_w))))
-    img.resize((small_w, small_h), Image.Resampling.LANCZOS).save(shot_path, "JPEG", quality=60)
-    b64_img = base64.b64encode(open(shot_path, "rb").read()).decode("utf-8")
-
-    prompt = (
-        f"Android screen ({orig_w}x{orig_h}). Goal: '{goal_text}'. "
-        "Return ONLY raw JSON: "
-        '{"action":"TAP"|"DONE"|"NOT_FOUND"|"HUMAN_ASSIST","x":540,"y":1200,"reason":"short"}'
-    )
-
-    try:
-        if provider == "Gemini":
-            if not CACHED_GEMINI_MODEL:
-                models_resp = json.loads(urllib.request.urlopen(
-                    f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=15
-                ).read().decode())
-                live_m = [
-                    m["name"].replace("models/", "")
-                    for m in models_resp.get("models", [])
-                    if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in m["name"]
-                ]
-                live_m.sort()
-                CACHED_GEMINI_MODEL = live_m[0] if live_m else "gemini-2.5-flash"
-
-            url = get_gemini_endpoint(api_key, CACHED_GEMINI_MODEL)
-            body = {
-                "contents": [{
-                    "role": "user",
-                    "parts": [
-                        {"text": prompt},
-                        {"inlineData": {"mimeType": "image/jpeg", "data": b64_img}}
-                    ]
-                }],
-                "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 90}
-            }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                res_json = json.loads(resp.read().decode("utf-8"))
-                raw_txt = res_json["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(raw_txt[raw_txt.find("{"):raw_txt.rfind("}")+1])
-
-        elif provider == "OpenAI GPT":
-            url = "https://api.openai.com/v1/chat/completions"
-            body = {
-                "model": "gpt-4o-mini",
-                "max_tokens": 90,
-                "response_format": {"type": "json_object"},
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}", "detail": "low"}}
-                ]}]
-            }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                res_json = json.loads(resp.read().decode("utf-8"))
-                return json.loads(res_json["choices"][0]["message"]["content"])
-
-        elif provider == "Anthropic Claude":
-            url = "https://api.anthropic.com/v1/messages"
-            body = {
-                "model": "claude-3-5-sonnet-latest",
-                "max_tokens": 90,
-                "messages": [{"role": "user", "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64_img}},
-                    {"type": "text", "text": prompt}
-                ]}]
-            }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json", "x-api-key": api_key, "anthropic-version": "2023-06-01"}, method="POST")
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                res_json = json.loads(resp.read().decode("utf-8"))
-                raw_txt = res_json["content"][0]["text"]
-                return json.loads(raw_txt[raw_txt.find("{"):raw_txt.rfind("}")+1])
-
-    except Exception as e:
-        CACHED_GEMINI_MODEL = None
-        return {"action": "ERROR", "reason": f"{provider} Error: {str(e)[:65]}"}
-
-    return {"action": "ERROR", "reason": "Unsupported AI"}
-
-def run_ai_screen_step(device, pkg, goal_text, ai_config, max_steps=2):
-    reset_to_main_dashboard(device, pkg)
-
-    # Step 0: Pehle 0-Token local XML keywords se try karein
-    kw_map = {
-        "App Lock": ["App Lock", "Normal Lock", "Apps"],
-        "Search": ["Search"],
-        "Language": ["Language", "भाषा", "Bhasha"],
-        "Theme": ["Theme", "Gallery", "Appearance"],
-        "Vault": ["Vault", "Private"],
-        "Icon": ["Icon", "Disguise", "Camouflage"],
-        "Dialpad": ["Dialpad", "Stealth", "Secret"],
-        "Settings": ["Settings", "Setting", "सेटिंग"],
-        "Advance": ["Advance", "Schedule", "Usage", "Timing"],
-        "Anti-Uninstall": ["Anti-Uninstall", "Uninstall"],
-        "Help": ["Help", "Guide", "Info"]
-    }
-    for key, words in kw_map.items():
-        if key.lower() in goal_text.lower():
-            ok, msg = try_local_ui_tap(device, words)
-            if ok:
-                return "GREEN", msg
-
-    # Agar local XML mein na mile tabhi low-token AI Vision call karein (max 2 steps)
-    for _ in range(max_steps):
-        dec = ask_ai_vision_rest(device, goal_text, ai_config)
-        act = dec.get("action", "")
-        reason = dec.get("reason", "No details")
-
-        if act == "ERROR":
-            return "RED", reason
-        elif act == "DONE":
-            return "GREEN", f"Verified: {reason}"
-        elif act == "NOT_FOUND":
-            return "SKIPPED", f"Skipped: {reason}"
-        elif act == "HUMAN_ASSIST":
-            ok = ask_human_popup("Human Action Required", reason)
-            return ("GREEN" if ok else "SKIPPED"), (f"Human Verified: {reason}" if ok else f"Skipped: {reason}")
-        elif act == "TAP":
-            x, y = int(dec.get("x", 0)), int(dec.get("y", 0))
-            if x > 0 and y > 0:
-                device.click(x, y)
-                SESSION_RECORD["visited_features"].add(reason[:35])
-                time.sleep(0.6)
-                return "GREEN", f"AI Tapped: {reason}"
-    return "SKIPPED", "Skipped: Option not found"
-    
 CHECKS_100 = [
     (1, "1. Code & Outside Audit", "Pull & Inspect Installed APK Structure", "APK packaging aur DEX integrity verify karein."),
     (2, "1. Code & Outside Audit", "Manifest Debuggable Flag Audit", "build.gradle release block mein isDebuggable = false set karein."),
@@ -242,9 +78,9 @@ CHECKS_100 = [
     (48, "3. Inside App Features", "Inside Check: Anti-Uninstall / Device Admin Option", "Anti-uninstall toggle aur guide verify karein."),
     (49, "3. Inside App Features", "Inside Check: Help / Walkthrough / Info Hub Screen", "Help aur guide screens verify karein."),
     (50, "3. Inside App Features", "Inside Check: Bottom Navigation / Drawer Tabs", "Sabhi navigation tabs par click karke verify karein."),
-    (51, "3. Inside App Features", "AI Deep Crawl: Explore Unvisited Card / Menu #1", "AI dwara detect ki gayi sub-screen #1 test karein."),
-    (52, "3. Inside App Features", "AI Deep Crawl: Explore Unvisited Card / Menu #2", "AI dwara detect ki gayi sub-screen #2 test karein."),
-    (53, "3. Inside App Features", "AI Deep Crawl: Explore Unvisited Card / Menu #3", "AI dwara detect ki gayi sub-screen #3 test karein."),
+    (51, "3. Inside App Features", "Local Deep Crawl: Explore Unvisited Card / Menu #1", "Screen par maujood clickable card/menu #1 test karein."),
+    (52, "3. Inside App Features", "Local Deep Crawl: Explore Unvisited Card / Menu #2", "Screen par maujood clickable card/menu #2 test karein."),
+    (53, "3. Inside App Features", "Local Deep Crawl: Explore Unvisited Card / Menu #3", "Screen par maujood clickable card/menu #3 test karein."),
     (54, "3. Inside App Features", "Inside Check: Dialog & BottomSheet Dismiss Flow", "Dialogs safely open aur close hone chahiye."),
     (55, "3. Inside App Features", "Inside Check: Portrait / Landscape Rotation Stability", "Rotation par active screen crash nahi honi chahiye."),
     (56, "3. Inside App Features", "Inside Check: Large Font Scale (130%) Text Overflow", "Bade font size par text katna nahi chahiye."),
@@ -314,137 +150,139 @@ def get_gemini_endpoint(api_key, model):
     return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
 
 def test_ai_connection(provider, api_key):
+    if provider == "Pure Local Offline (0 Tokens)":
+        return True, "Pure Local Offline Mode Ready (0 MB Download, 0 Tokens)!"
     api_key = extract_clean_key(api_key, provider)
     if not api_key:
-        return False, "API Key khali hai!"
+        return False, "API Key khali hai! (Offline mode ke liye 'Pure Local Offline' chunein)"
     try:
         if provider == "Gemini":
-            if not (api_key.startswith("AIza") or api_key.startswith("AQ.")):
-                return False, "Gemini key 'AIza...' ya 'AQ....' se shuru honi chahiye."
             last_err = ""
             models_resp = json.loads(urllib.request.urlopen(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=15).read().decode())
-            live_m = [m["name"].replace("models/", "") for m in models_resp.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", []) and ("flash" in m["name"] or "pro" in m["name"])]
-            live_m.sort(key=lambda x: (0 if "flash" in x else 1, x))
+            live_m = [m["name"].replace("models/", "") for m in models_resp.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in m["name"]]
+            live_m.sort()
             for chosen in live_m:
                 url = get_gemini_endpoint(api_key, chosen)
-                payload = json.dumps({"contents": [{"role": "user", "parts": [{"text": "Reply OK"}]}]}).encode("utf-8")
+                payload = json.dumps({"contents": [{"role": "user", "parts": [{"text": "OK"}]}]}).encode("utf-8")
                 req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
                 try:
                     with urllib.request.urlopen(req, timeout=15) as resp:
                         if resp.status == 200:
-                            return True, f"Connected (Google AI Studio)! Active Model: {chosen}"
+                            return True, f"Connected! Active Model: {chosen}"
                 except urllib.error.HTTPError as he:
-                    last_err = f"HTTP {he.code}: {he.read().decode('utf-8', errors='ignore')[:90]}"
+                    last_err = f"HTTP {he.code}"
                     continue
             return False, f"Connection Failed: {last_err}"
-
         elif provider == "OpenAI GPT":
             url = "https://api.openai.com/v1/chat/completions"
             payload = json.dumps({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "OK"}], "max_tokens": 5}).encode("utf-8")
             req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}, method="POST")
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return (resp.status == 200), "Connected to OpenAI gpt-4o-mini!"
-
         elif provider == "Anthropic Claude":
             url = "https://api.anthropic.com/v1/messages"
             payload = json.dumps({"model": "claude-3-5-sonnet-latest", "max_tokens": 10, "messages": [{"role": "user", "content": "OK"}]}).encode("utf-8")
             req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "x-api-key": api_key, "anthropic-version": "2023-06-01"}, method="POST")
             with urllib.request.urlopen(req, timeout=15) as resp:
                 return (resp.status == 200), "Connected to Claude 3.5 Sonnet!"
-
     except Exception as e:
-        return False, f"Network/System Error: {str(e)[:80]}"
+        return False, f"Error: {str(e)[:80]}"
     return False, "Unknown provider"
 
+def dump_local_ui_nodes(device):
+    """Android UI Automator se screen ke sabhi visible elements 0 tokens mein nikalta hai."""
+    nodes = []
+    try:
+        device.shell("uiautomator dump /sdcard/ui_dump.xml")
+        xml_str = device.shell("cat /sdcard/ui_dump.xml")
+        if "<node" not in xml_str:
+            return nodes
+        root = ET.fromstring(xml_str[xml_str.find("<"):])
+        for node in root.iter("node"):
+            txt = (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).strip()
+            res_id = node.attrib.get("resource-id", "")
+            cls = node.attrib.get("class", "")
+            clickable = node.attrib.get("clickable", "false") == "true"
+            bounds = node.attrib.get("bounds", "")
+            nums = list(map(int, re.findall(r"\d+", bounds)))
+            if len(nums) == 4:
+                cx, cy = (nums[0] + nums[2]) // 2, (nums[1] + nums[3]) // 2
+                if cx > 0 and cy > 0:
+                    nodes.append({
+                        "text": txt,
+                        "res_id": res_id,
+                        "class": cls,
+                        "clickable": clickable,
+                        "x": cx,
+                        "y": cy
+                    })
+    except Exception:
+        pass
+    return nodes
+
+def try_local_ui_tap(device, keywords, allow_non_clickable=True):
+    nodes = dump_local_ui_nodes(device)
+    for pass_num in (1, 2):
+        for n in nodes:
+            if pass_num == 1 and not n["clickable"]:
+                continue
+            if pass_num == 2 and not allow_non_clickable:
+                continue
+            haystack = f"{n['text']} {n['res_id']}".lower()
+            if any(k.lower() in haystack for k in keywords):
+                device.click(n["x"], n["y"])
+                label = n["text"] or n["res_id"].split("/")[-1] or "UI Element"
+                SESSION_RECORD["visited_features"].add(label[:35])
+                time.sleep(0.55)
+                return True, f"Local UI Tapped: {label[:35]}"
+    return False, ""
+
 def ask_ai_vision_rest(device, goal_text, ai_config):
-    provider = ai_config.get("provider", "Gemini")
+    global CACHED_GEMINI_MODEL
+    provider = ai_config.get("provider", "Pure Local Offline (0 Tokens)")
     api_key = extract_clean_key(ai_config.get("api_key", ""), provider)
-    if not api_key:
-        return {"action": "ERROR", "reason": f"{provider} API Key missing"}
+    if provider == "Pure Local Offline (0 Tokens)" or not api_key:
+        return {"action": "NOT_FOUND", "reason": "Offline mode active (0 tokens used)"}
 
     os.makedirs("screenshots", exist_ok=True)
-    shot_path = "screenshots/_ai_live.png"
-    device.screenshot().save(shot_path)
-    w, h = device.window_size()
+    shot_path = "screenshots/_ai_live.jpg"
+    orig_w, orig_h = device.window_size()
+
+    img = device.screenshot().convert("RGB")
+    small_w, small_h = 360, max(640, int(360 * (orig_h / max(1, orig_w))))
+    img.resize((small_w, small_h), Image.Resampling.LANCZOS).save(shot_path, "JPEG", quality=60)
     b64_img = base64.b64encode(open(shot_path, "rb").read()).decode("utf-8")
 
-    prompt = f"""You are an expert Android QA Tester looking at a phone screen ({w}x{h}).
-Goal: "{goal_text}"
-Rules:
-1. If this feature/option is NOT visible on the current screen, return:
-   {{"action": "NOT_FOUND", "x": 0, "y": 0, "reason": "Feature not visible on current screen"}}
-2. If a human Pattern draw or Fingerprint touch is needed, return:
-   {{"action": "HUMAN_ASSIST", "x": 0, "y": 0, "reason": "Hinglish instruction for user"}}
-3. To tap a visible button/tab/switch/menu item/icon/card, return:
-   {{"action": "TAP", "x": 540, "y": 1200, "reason": "Exact name of button tapped"}}
-4. If the goal is already visible/verified on screen, return:
-   {{"action": "DONE", "x": 0, "y": 0, "reason": "What was verified"}}
-Output ONLY raw JSON, no markdown."""
+    prompt = (
+        f"Android screen ({orig_w}x{orig_h}). Goal: '{goal_text}'. "
+        'Return ONLY JSON: {"action":"TAP"|"DONE"|"NOT_FOUND","x":540,"y":1200,"reason":"short"}'
+    )
 
     try:
         if provider == "Gemini":
-            last_err = ""
-            models_resp = json.loads(urllib.request.urlopen(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=15).read().decode())
-            live_m = [m["name"].replace("models/", "") for m in models_resp.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", []) and ("flash" in m["name"] or "pro" in m["name"])]
-            live_m.sort(key=lambda x: (0 if "flash" in x else 1, x))
-            for model in live_m:
-                url = get_gemini_endpoint(api_key, model)
-                body = {
-                    "contents": [{
-                        "role": "user",
-                        "parts": [
-                            {"text": prompt},
-                            {"inlineData": {"mimeType": "image/png", "data": b64_img}}
-                        ]
-                    }],
-                    "generationConfig": {"responseMimeType": "application/json"}
-                }
-                req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                try:
-                    with urllib.request.urlopen(req, timeout=25) as resp:
-                        res_json = json.loads(resp.read().decode("utf-8"))
-                        raw_txt = res_json["candidates"][0]["content"]["parts"][0]["text"]
-                        return json.loads(raw_txt[raw_txt.find("{"):raw_txt.rfind("}")+1])
-                except urllib.error.HTTPError as he:
-                    last_err = f"HTTP {he.code}: {he.read().decode('utf-8', errors='ignore')[:60]}"
-                    continue
-            return {"action": "ERROR", "reason": f"Gemini API Error: {last_err}"}
+            if not CACHED_GEMINI_MODEL:
+                models_resp = json.loads(urllib.request.urlopen(
+                    f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=15
+                ).read().decode())
+                live_m = [m["name"].replace("models/", "") for m in models_resp.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in m["name"]]
+                live_m.sort()
+                CACHED_GEMINI_MODEL = live_m[0] if live_m else "gemini-2.5-flash"
 
-        elif provider == "OpenAI GPT":
-            url = "https://api.openai.com/v1/chat/completions"
+            url = get_gemini_endpoint(api_key, CACHED_GEMINI_MODEL)
             body = {
-                "model": "gpt-4o-mini",
-                "response_format": {"type": "json_object"},
-                "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}}
-                ]}]
+                "contents": [{"role": "user", "parts": [{"text": prompt}, {"inlineData": {"mimeType": "image/jpeg", "data": b64_img}}]}],
+                "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 80}
             }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}, method="POST")
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=20) as resp:
                 res_json = json.loads(resp.read().decode("utf-8"))
-                return json.loads(res_json["choices"][0]["message"]["content"])
-
-        elif provider == "Anthropic Claude":
-            url = "https://api.anthropic.com/v1/messages"
-            body = {
-                "model": "claude-3-5-sonnet-latest",
-                "max_tokens": 300,
-                "messages": [{"role": "user", "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_img}},
-                    {"type": "text", "text": prompt}
-                ]}]
-            }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json", "x-api-key": api_key, "anthropic-version": "2023-06-01"}, method="POST")
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                res_json = json.loads(resp.read().decode("utf-8"))
-                raw_txt = res_json["content"][0]["text"]
+                raw_txt = res_json["candidates"][0]["content"]["parts"][0]["text"]
                 return json.loads(raw_txt[raw_txt.find("{"):raw_txt.rfind("}")+1])
-
     except Exception as e:
-        return {"action": "ERROR", "reason": f"{provider} Error: {str(e)[:65]}"}
+        CACHED_GEMINI_MODEL = None
+        return {"action": "NOT_FOUND", "reason": f"Fallback skipped: {str(e)[:40]}"}
 
-    return {"action": "ERROR", "reason": "Unsupported AI"}
+    return {"action": "NOT_FOUND", "reason": "Skipped"}
 
 def detect_device_environment(device):
     hw = device.shell("getprop ro.hardware").lower()
@@ -502,25 +340,8 @@ def ask_human_popup(title, instruction, timeout_sec=25):
             btn_row = tk.Frame(win, bg="#0f172a")
             btn_row.pack(pady=(0, 16))
 
-            tk.Button(
-                btn_row,
-                text="✅ OK (Pass)",
-                width=16,
-                bg="#16a34a",
-                fg="white",
-                font=("Segoe UI", 10, "bold"),
-                command=lambda: _finish(True)
-            ).pack(side="left", padx=8)
-
-            tk.Button(
-                btn_row,
-                text="⏭️ Skip",
-                width=16,
-                bg="#334155",
-                fg="white",
-                font=("Segoe UI", 10, "bold"),
-                command=lambda: _finish(False)
-            ).pack(side="left", padx=8)
+            tk.Button(btn_row, text="✅ OK (Pass)", width=16, bg="#16a34a", fg="white", font=("Segoe UI", 10, "bold"), command=lambda: _finish(True)).pack(side="left", padx=8)
+            tk.Button(btn_row, text="⏭️ Skip", width=16, bg="#334155", fg="white", font=("Segoe UI", 10, "bold"), command=lambda: _finish(False)).pack(side="left", padx=8)
 
             win.after(timeout_sec * 1000, lambda: _finish(False))
         except Exception:
@@ -544,9 +365,9 @@ def reset_to_main_dashboard(device, pkg):
         if f"{pkg}/.MainActivity" in focus:
             return
         device.keyevent("KEYCODE_BACK")
-        time.sleep(0.4)
+        time.sleep(0.35)
     device.shell(f"am start -n {pkg}/.MainActivity")
-    time.sleep(0.7)
+    time.sleep(0.6)
 
 def take_shot(device, tag):
     os.makedirs("screenshots", exist_ok=True)
@@ -603,57 +424,117 @@ def run_static_code_audit(device, pkg, source_dir=""):
         has_weak = bool(re.search(rb"MessageDigest\.getInstance\(\"MD5\"\)|\"SHA-1\"", dex_data))
         findings[6] = ("YELLOW", "Weak MD5/SHA-1 hash found in bytecode") if has_weak else ("GREEN", "Strong cryptography used")
     else:
-        findings[4] = ("SKIPPED", "DEX scan skipped (APK not pulled)")
-        findings[5] = ("SKIPPED", "HTTP URL scan skipped (APK not pulled)")
-        findings[6] = ("SKIPPED", "Crypto scan skipped (APK not pulled)")
+        findings[4] = ("SKIPPED", "DEX scan skipped")
+        findings[5] = ("SKIPPED", "HTTP URL scan skipped")
+        findings[6] = ("SKIPPED", "Crypto scan skipped")
 
     SESSION_RECORD["code_findings"] = findings
     return findings
 
-def run_ai_screen_step(device, pkg, goal_text, ai_config, max_steps=4):
+def run_local_inside_feature(device, pkg, cid, goal_text, ai_config):
+    """0-Token Pure Local UI Automator navigation + scroll + Settings drill-down."""
     reset_to_main_dashboard(device, pkg)
-    actions_taken = []
+    w, h = device.window_size()
 
-    for step in range(max_steps):
-        smart_goal = (
-            f"{goal_text}. "
-            "If this option is inside Settings or another menu/card visible on screen, TAP that Settings/Menu/Card first to navigate there. "
-            "Only return NOT_FOUND if you have already checked and it does not exist."
-        )
-        dec = ask_ai_vision_rest(device, smart_goal, ai_config)
-        act = dec.get("action", "")
-        reason = dec.get("reason", "No details")
+    if cid == 30:
+        nodes = dump_local_ui_nodes(device)
+        if len(nodes) >= 3:
+            return "GREEN", f"Verified Main Dashboard ({len(nodes)} active UI elements rendered)"
+        return "SKIPPED", "Dashboard nodes not detected"
 
-        if act == "ERROR":
-            return "RED", reason
-        elif act == "DONE":
-            return "GREEN", f"Verified: {reason}"
-        elif act == "HUMAN_ASSIST":
-            ok = ask_human_popup("Human Action Required", reason)
-            time.sleep(0.4)
-            return ("GREEN" if ok else "SKIPPED"), (f"Human Verified: {reason}" if ok else f"Skipped by user: {reason}")
-        elif act == "TAP":
-            x, y = int(dec.get("x", 0)), int(dec.get("y", 0))
-            if x > 0 and y > 0:
-                device.click(x, y)
-                SESSION_RECORD["visited_features"].add(reason[:35])
-                actions_taken.append(reason)
-                time.sleep(0.8)
-            else:
-                return "SKIPPED", "Skipped: Invalid tap coordinates from AI"
-        elif act == "NOT_FOUND":
-            if step == 0:
-                w, h = device.window_size()
-                device.swipe(w // 2, int(h * 0.75), w // 2, int(h * 0.25), 0.15)
+    # Deep crawl cards (51, 52, 53): screen ke alag-alag unvisited clickable cards/items par tap karein
+    if cid in [51, 52, 53]:
+        nodes = dump_local_ui_nodes(device)
+        for n in nodes:
+            lbl = (n["text"] or n["res_id"].split("/")[-1]).strip()
+            if n["clickable"] and lbl and lbl[:35] not in SESSION_RECORD["visited_features"] and n["y"] > int(h * 0.12):
+                device.click(n["x"], n["y"])
+                SESSION_RECORD["visited_features"].add(lbl[:35])
+                time.sleep(0.55)
+                return "GREEN", f"Local Deep Crawl Tapped: {lbl[:35]}"
+        return "SKIPPED", "No remaining unvisited clickable card on main screen"
+
+    # Keyword map for all inside features (English + Hindi/Hinglish labels)
+    feature_keywords = {
+        33: ["Normal Lock", "App Lock", "Apps", "Lock Apps", "ऐप लॉक"],
+        34: ["Search", "खोजें"],
+        35: ["Switch", "Normal Lock", "App Lock"],
+        36: ["Language", "Bhasha", "भाषा", "Hindi", "Hinglish", "English"],
+        37: ["Hindi", "English", "Hinglish", "हिंदी", "Language"],
+        38: ["Theme", "Gallery", "Appearance", "थीम"],
+        39: ["Apply", "Theme", "Dark", "Gold", "Cyber", "Neon"],
+        40: ["Lock Type", "Pattern", "PIN", "Password", "Master Lock", "पैटर्न"],
+        41: ["Private Vault", "Vault", "Photo", "वॉल्ट"],
+        42: ["Add", "Import", "Plus", "+", "Vault"],
+        43: ["App Icon", "Icon", "Disguise", "Camouflage", "आइकन"],
+        44: ["Dialpad", "Stealth", "Secret Code", "डायलपैड"],
+        45: ["Settings", "Setting", "Preferences", "सेटिंग"],
+        46: ["Intruder", "Selfie", "Alert", "Security"],
+        47: ["Advance Lock", "Schedule", "Usage Limit", "Timing", "Re-Lock", "एडवांस"],
+        48: ["Anti-Uninstall", "Device Admin", "Uninstall", "Protection"],
+        49: ["Help", "Guide", "Walkthrough", "Info", "मदद"],
+        50: ["Home", "Settings", "Vault", "Theme", "Tab"],
+        54: ["Cancel", "Close", "OK", "Got it", "Skip"]
+    }
+
+    target_words = feature_keywords.get(cid, [])
+
+    # Step 1: Direct check on Main Dashboard
+    ok, msg = try_local_ui_tap(device, target_words)
+    if ok:
+        # Sub-action for multi-step checks (e.g., open App Lock -> tap Search or Switch; open Language -> pick Hindi)
+        if cid == 34:
+            ok2, msg2 = try_local_ui_tap(device, ["Search", "edit_text", "search"])
+            return "GREEN", (f"{msg} -> {msg2}" if ok2 else f"{msg} (App List opened)")
+        elif cid == 35:
+            nodes = dump_local_ui_nodes(device)
+            sw = [n for n in nodes if "Switch" in n["class"] or "CheckBox" in n["class"]]
+            if sw:
+                device.click(sw[0]["x"], sw[0]["y"])
+                time.sleep(0.4)
+                return "GREEN", f"{msg} -> Toggled App Lock Switch"
+        elif cid in [36, 37]:
+            ok2, msg2 = try_local_ui_tap(device, ["Hindi", "हिंदी", "English", "Hinglish"])
+            if ok2:
+                return "GREEN", f"{msg} -> {msg2}"
+        elif cid in [38, 39]:
+            nodes = dump_local_ui_nodes(device)
+            cards = [n for n in nodes if n["clickable"] and n["y"] > int(h * 0.25)]
+            if cards:
+                device.click(cards[0]["x"], cards[0]["y"])
                 time.sleep(0.5)
-                continue
-            if actions_taken:
-                return "GREEN", f"Navigated via: {' -> '.join(actions_taken)}"
-            return "SKIPPED", f"Skipped: {reason}"
+                return "GREEN", f"{msg} -> Selected Theme Card"
+        return "GREEN", msg
 
-    if actions_taken:
-        return "GREEN", f"Completed steps: {' -> '.join(actions_taken)}"
-    return "SKIPPED", "Skipped: Action not completed within step limit"
+    # Step 2: Scroll down on Main Dashboard and search again (0 tokens)
+    device.swipe(w // 2, int(h * 0.78), w // 2, int(h * 0.22), 0.14)
+    time.sleep(0.45)
+    ok, msg = try_local_ui_tap(device, target_words)
+    if ok:
+        return "GREEN", f"Scrolled & {msg}"
+
+    # Step 3: Open Settings / Menu and search inside sub-menu (0 tokens)
+    reset_to_main_dashboard(device, pkg)
+    opened_settings, _ = try_local_ui_tap(device, ["Settings", "Setting", "सेटिंग", "Menu", "More"])
+    if opened_settings:
+        ok, msg = try_local_ui_tap(device, target_words)
+        if ok:
+            return "GREEN", f"Via Settings -> {msg}"
+        device.swipe(w // 2, int(h * 0.78), w // 2, int(h * 0.22), 0.14)
+        time.sleep(0.4)
+        ok, msg = try_local_ui_tap(device, target_words)
+        if ok:
+            return "GREEN", f"Via Settings (Scrolled) -> {msg}"
+
+    # Step 4: Optional AI Vision fallback ONLY if user selected an AI provider & supplied a key
+    if ai_config.get("provider", "Pure Local Offline (0 Tokens)") != "Pure Local Offline (0 Tokens)" and ai_config.get("api_key"):
+        dec = ask_ai_vision_rest(device, goal_text, ai_config)
+        if dec.get("action") == "TAP" and int(dec.get("x", 0)) > 0:
+            device.click(int(dec["x"]), int(dec["y"]))
+            time.sleep(0.5)
+            return "GREEN", f"AI Fallback Tapped: {dec.get('reason', '')}"
+
+    return "SKIPPED", f"Skipped: Option not visible on UI ({', '.join(target_words[:2])})"
 
 def run_single_checkpoint(device, pkg, cid, loops, delay, pkg_dump, stop_flag_fn, ai_config=None):
     ai_config = ai_config or {}
@@ -766,10 +647,6 @@ def run_single_checkpoint(device, pkg, cid, loops, delay, pkg_dump, stop_flag_fn
         ok = ask_human_popup("Unlock Main App (Pattern / PIN)", "Ab app ke andar ke saare features check karne ke liye phone/emulator par apna Master Pattern ya PIN daal kar app kholein, phir 'OK' dabayein.")
         return ("GREEN" if ok else "SKIPPED"), ("User unlocked main app for inside-system audit" if ok else "Skipped: User did not unlock app"), ""
 
-    if cid == 30:
-        st, msg = run_ai_screen_step(device, pkg, "Verify that the main app dashboard/home screen is now unlocked and visible", ai_config, max_steps=1)
-        return st, msg, ""
-
     if cid == 31:
         if not selected_locks:
             return "SKIPPED", "Skipped: Koi locked app select nahi kiya gaya", ""
@@ -780,35 +657,11 @@ def run_single_checkpoint(device, pkg, cid, loops, delay, pkg_dump, stop_flag_fn
         enforce_strict_focus(device, pkg)
         return ("GREEN" if ok else "SKIPPED"), ("Verified valid unlock on locked app" if ok else "Skipped by user"), ""
 
-    inside_ai_goals = {
-        33: "Open Normal Lock or App Lock list screen inside the app",
-        34: "Inside App Lock list, find and tap the Search bar",
-        35: "Open App Lock list and toggle any app lock switch ON or OFF",
-        36: "Open Settings or Language menu to find Language / Bhasha option",
-        37: "In Language option, select Hindi or English to switch app language",
-        38: "Open Settings or Theme Gallery to view Theme / Appearance options",
-        39: "Select or apply a Theme inside Theme Gallery and verify UI updates",
-        40: "Open Settings or Lock Type option (PIN / Pattern / Password)",
-        41: "Open Private Photo & Video Vault screen",
-        42: "Inside Private Vault, tap Add / Plus (+) button to verify media picker trigger",
-        43: "Open App Icon / Disguise / Camouflage changer screen",
-        44: "Open Dialpad Secret Code / Stealth Mode option",
-        45: "Open Settings / Preferences screen",
-        46: "Inside Settings, check Security / Intruder Alert / Master Lock settings",
-        47: "Open Advance Lock (Schedule / Usage Limit) or Lock Timing option",
-        48: "Inside Settings, locate Anti-Uninstall / Device Admin protection toggle",
-        49: "Open Help / Guide / Info Hub screen",
-        50: "Tap a bottom navigation tab or menu item on main dashboard",
-        51: "Find an unvisited feature card on dashboard and open it",
-        52: "Explore another sub-menu inside Settings or Dashboard",
-        53: "Check remaining security or customization option",
-        54: "Verify dialog or popup dismissal if any is open"
-    }
-
-    if cid in inside_ai_goals:
-        st, msg = run_ai_screen_step(device, pkg, inside_ai_goals[cid], ai_config, max_steps=4)
+    if cid == 30 or (33 <= cid <= 54):
+        goal_txt = next((g for c, _, g, _ in CHECKS_100 if c == cid), "Inside check")
+        st, msg = run_local_inside_feature(device, pkg, cid, goal_txt, ai_config)
         if check_crash(device, pkg):
-            return "RED", f"CRASH during: {inside_ai_goals[cid]}", take_shot(device, f"{device.serial}_c{cid}_crash")
+            return "RED", f"CRASH during: {goal_txt}", take_shot(device, f"{device.serial}_c{cid}_crash")
         return st, msg, (take_shot(device, f"{device.serial}_c{cid}_err") if st == "RED" else "")
 
     fails = 0

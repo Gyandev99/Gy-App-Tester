@@ -12,7 +12,7 @@ import webbrowser
 from datetime import datetime
 from tkinter import filedialog
 import customtkinter as ctk
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 from adbutils import adb
 from jinja2 import Template
 import audit_engine_100 as engine
@@ -31,7 +31,7 @@ class GyAppTester(ctk.CTk):
     def __init__(self):
         super().__init__()
         engine.SESSION_RECORD["ui_root"] = self
-        self.title("Gy App Tester — Honest AI Vision & Code QA Suite")
+        self.title("Gy App Tester — Zero-Token Local & AI QA Suite")
         self.geometry("1280x740")
         self.minsize(1120, 660)
 
@@ -47,12 +47,6 @@ class GyAppTester(ctk.CTk):
         self.source_folder = ""
 
         self._load_logo()
-        try:
-            from PIL import ImageTk
-            self._icon_tk = ImageTk.PhotoImage(Image.open(resource_path("logo.png")))
-            self.iconphoto(False, self._icon_tk)
-        except Exception:
-            pass
         self._build_ui()
         self._load_saved_ai_config()
         self.refresh_devices()
@@ -66,7 +60,13 @@ class GyAppTester(ctk.CTk):
             d.rounded_rectangle([8, 8, 120, 120], radius=26, outline="white", width=6)
             img.save("logo.png")
             logo_path = "logo.png"
-        self.logo_img = ctk.CTkImage(Image.open(logo_path), size=(48, 48))
+        pil_logo = Image.open(logo_path)
+        self.logo_img = ctk.CTkImage(pil_logo, size=(48, 48))
+        try:
+            self._icon_tk = ImageTk.PhotoImage(pil_logo)
+            self.iconphoto(False, self._icon_tk)
+        except Exception:
+            pass
 
     def _build_ui(self):
         header = ctk.CTkFrame(self, height=72, corner_radius=0, fg_color="#090d16")
@@ -76,7 +76,7 @@ class GyAppTester(ctk.CTk):
 
         t_frame = ctk.CTkFrame(header, fg_color="transparent")
         t_frame.pack(side="left", pady=10)
-        ctk.CTkLabel(t_frame, text="Gy App Tester (AI Vision + Real Audit)", font=("Segoe UI", 21, "bold"), text_color="#a855f7").pack(anchor="w")
+        ctk.CTkLabel(t_frame, text="Gy App Tester (Zero-Token Local + Real Audit)", font=("Segoe UI", 21, "bold"), text_color="#a855f7").pack(anchor="w")
         ctk.CTkLabel(t_frame, text="Outside Lock/Bypass Audit -> Emulator/Phone Auth -> Inside Language, Theme & Feature Verification", font=("Segoe UI", 12), text_color="#94a3b8").pack(anchor="w")
 
         self.dev_status = ctk.CTkLabel(header, text="Scanning Devices...", font=("Segoe UI", 13, "bold"), fg_color="#1e293b", corner_radius=8, padx=14, pady=8)
@@ -85,7 +85,7 @@ class GyAppTester(ctk.CTk):
         self.tabs = ctk.CTkTabview(self, corner_radius=12, fg_color="#0f172a")
         self.tabs.pack(fill="both", expand=True, padx=16, pady=10)
 
-        self.tab_run = self.tabs.add("🚀  AI Live Audit & Target Setup")
+        self.tab_run = self.tabs.add("🚀  Live Audit & Target Setup")
         self.tab_lock_apps = self.tabs.add("🔒  Select Apps To Lock & Test")
         self.tab_vault = self.tabs.add("📂  Saved Reports Vault")
 
@@ -97,15 +97,21 @@ class GyAppTester(ctk.CTk):
         ai_card = ctk.CTkFrame(self.tab_run, fg_color="#1e293b", corner_radius=10)
         ai_card.pack(fill="x", padx=12, pady=(8, 6))
 
-        ctk.CTkLabel(ai_card, text="AI Engine:", font=("Segoe UI", 13, "bold"), text_color="#c084fc").pack(side="left", padx=(14, 6), pady=10)
-        self.ai_provider = ctk.CTkOptionMenu(ai_card, width=145, height=34, values=["Gemini", "OpenAI GPT", "Anthropic Claude"])
+        ctk.CTkLabel(ai_card, text="Engine Mode:", font=("Segoe UI", 13, "bold"), text_color="#c084fc").pack(side="left", padx=(14, 6), pady=10)
+        self.ai_provider = ctk.CTkOptionMenu(
+            ai_card,
+            width=215,
+            height=34,
+            values=["Pure Local Offline (0 Tokens)", "Gemini", "OpenAI GPT", "Anthropic Claude"]
+        )
+        self.ai_provider.set("Pure Local Offline (0 Tokens)")
         self.ai_provider.pack(side="left", padx=6, pady=10)
 
-        ctk.CTkLabel(ai_card, text="API Key:", font=("Segoe UI", 13, "bold"), text_color="#cbd5e1").pack(side="left", padx=(10, 6), pady=10)
-        self.api_key_entry = ctk.CTkEntry(ai_card, width=320, height=34, placeholder_text="Paste Gemini (AIza...) / GPT / Claude API Key...")
+        ctk.CTkLabel(ai_card, text="API Key (Optional):", font=("Segoe UI", 13, "bold"), text_color="#cbd5e1").pack(side="left", padx=(10, 6), pady=10)
+        self.api_key_entry = ctk.CTkEntry(ai_card, width=260, height=34, placeholder_text="Optional (Not needed for Offline Mode)")
         self.api_key_entry.pack(side="left", padx=6, pady=10)
 
-        ctk.CTkButton(ai_card, text="🔌 Test & Save AI", width=135, height=34, fg_color="#0284c7", hover_color="#0369a1", command=self._test_and_save_ai).pack(side="left", padx=6, pady=10)
+        ctk.CTkButton(ai_card, text="🔌 Test & Save", width=125, height=34, fg_color="#0284c7", hover_color="#0369a1", command=self._test_and_save_ai).pack(side="left", padx=6, pady=10)
 
         ctk.CTkButton(ai_card, text="📁 Code Folder", width=130, height=34, fg_color="#0f766e", hover_color="#115e59", command=self._pick_source_folder).pack(side="right", padx=14, pady=10)
 
@@ -155,7 +161,7 @@ class GyAppTester(ctk.CTk):
 
         self.console = ctk.CTkTextbox(self.tab_run, font=("Consolas", 13), fg_color="#060911", text_color="#e2e8f0", corner_radius=10)
         self.console.pack(fill="both", expand=True, padx=12, pady=(0, 10))
-        self.write_log("Ready! 1) 'Test & Save AI' dabayein. 2) 'Select Apps To Lock & Test' tab mein lock apps chunein. 3) START dabayein.")
+        self.write_log("Ready! Pure Local Offline (0 Tokens) mode active hai. Seedha 'START REAL AUDIT' dabayein!")
 
     def _build_lock_apps_tab(self):
         top = ctk.CTkFrame(self.tab_lock_apps, fg_color="#1e293b", corner_radius=10)
@@ -183,7 +189,7 @@ class GyAppTester(ctk.CTk):
         self.api_key_entry.insert(0, clean_key)
         with open(self.config_file, "w", encoding="utf-8") as f:
             json.dump({"provider": provider, "api_key": clean_key}, f)
-        self.write_log(f"Testing {provider} API connection...")
+        self.write_log(f"Testing {provider} mode...")
         def _ping():
             ok, msg = engine.test_ai_connection(provider, clean_key)
             self.after(0, lambda: self.write_log(f"{'✅' if ok else '❌'} {msg}"))
@@ -193,7 +199,7 @@ class GyAppTester(ctk.CTk):
         if os.path.exists(self.config_file):
             try:
                 data = json.load(open(self.config_file, "r", encoding="utf-8"))
-                prov = data.get("provider", "Gemini")
+                prov = data.get("provider", "Pure Local Offline (0 Tokens)")
                 self.ai_provider.set(prov)
                 clean = engine.extract_clean_key(data.get("api_key", ""), prov)
                 self.api_key_entry.delete(0, "end")
@@ -278,8 +284,8 @@ class GyAppTester(ctk.CTk):
         pkg = self.pkg_input.get().strip()
         provider = self.ai_provider.get()
         api_key = engine.extract_clean_key(self.api_key_entry.get(), provider)
-        if not pkg or not api_key:
-            self.write_log("ERROR: Package name aur API Key dono zaroori hain!")
+        if not pkg:
+            self.write_log("ERROR: Package name zaroori hai!")
             return
 
         with open(self.config_file, "w", encoding="utf-8") as f:
