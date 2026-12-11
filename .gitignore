@@ -1,17 +1,11 @@
-# Build & Executable files
-dist/
-build/
-*.exe
-*.spec
+ai_config.json
 __pycache__/
-*.py[cod]
-
-# Generated test reports & screenshots
-reports/
+build/
+dist/
+temp_apk/
 screenshots/
-*.html
+*.spec
 
-# Virtual environments & IDE
-.venv/
-venv/
-.vscode/
+*.exe
+*.dll
+Saved_Reports/
